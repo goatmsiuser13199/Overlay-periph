@@ -12,14 +12,23 @@ use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, GetMonitorInfoW, MonitorFromWindow, SetWindowRgn, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationCondition, TreeScope_Descendants,
+    UIA_AutomationIdPropertyId,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETTASKBARPOS, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, FindWindowW, GetAncestor, GetForegroundWindow, GetSystemMetrics,
+    CallWindowProcW, DefWindowProcW, FindWindowExW, FindWindowW, GetAncestor, GetForegroundWindow,
+    GetSystemMetrics,
     GetWindowRect, GetWindowThreadProcessId, IsChild, IsWindowVisible, ShowWindow, WindowFromPoint,
     GetWindowLongW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SystemParametersInfoW, GA_ROOT,
     SW_SHOWNOACTIVATE, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GWLP_WNDPROC, HWND_TOPMOST,
@@ -481,11 +490,73 @@ pub fn taskbar_centered() -> bool {
 }
 
 fn taskbar_left_slot() -> i32 {
-    let mut x = px(12);
-    if reg_dword(w!("TaskbarDa")) == Some(1) {
-        x += px(168);
+    widgets_right()
+        .map(|right| right + px(8))
+        .unwrap_or_else(|| px(12))
+}
+
+fn widgets_right() -> Option<i32> {
+    let tray = taskbar_hwnd()?;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let value = VARIANT::from("WidgetsButton");
+        let condition = automation
+            .CreatePropertyCondition(UIA_AutomationIdPropertyId, &value)
+            .ok()?;
+        if let Some(right) = widget_right_in(&automation, &condition, tray) {
+            return Some(right);
+        }
+        let mut child = HWND::default();
+        loop {
+            child = FindWindowExW(
+                Some(tray),
+                Some(child),
+                w!("Windows.UI.Composition.DesktopWindowContentBridge"),
+                None,
+            )
+            .unwrap_or_default();
+            if child.0.is_null() {
+                return None;
+            }
+            if let Some(right) = widget_right_in(&automation, &condition, child) {
+                return Some(right);
+            }
+        }
     }
-    x
+}
+
+fn widget_right_in(
+    automation: &IUIAutomation,
+    condition: &IUIAutomationCondition,
+    hwnd: HWND,
+) -> Option<i32> {
+    unsafe {
+        let root = automation.ElementFromHandle(hwnd).ok()?;
+        let items = root.FindAll(TreeScope_Descendants, condition).ok()?;
+        let count = items.Length().ok()?;
+        let taskbar = taskbar_rect();
+        let mut best: Option<i32> = None;
+        for index in 0..count {
+            let Ok(button) = items.GetElement(index) else {
+                continue;
+            };
+            let Ok(rect) = button.CurrentBoundingRectangle() else {
+                continue;
+            };
+            if rect.right - rect.left < 8
+                || rect.bottom <= taskbar.top
+                || rect.top >= taskbar.bottom
+                || rect.right <= taskbar.left
+                || rect.left >= taskbar.right
+            {
+                continue;
+            }
+            best = Some(best.map_or(rect.right, |right| right.max(rect.right)));
+        }
+        best
+    }
 }
 
 pub fn start_menu_open() -> bool {

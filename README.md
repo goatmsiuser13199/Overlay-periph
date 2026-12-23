@@ -1,14 +1,16 @@
+English | [Français](README.fr.md)
+
 # Periph
 
-Batterie des périphériques sans fil, sans les logiciels constructeur.
+Wireless peripheral battery, without the manufacturer apps.
 
-## Installer
+## Install
 
-1. [Télécharger Periph-Setup.exe](https://github.com/goatmsiuser13199/Overlay-periph/raw/main/Periph-Setup.exe)
-2. Double-cliquer
+1. [Download Periph-Setup.exe](https://github.com/goatmsiuser13199/Overlay-periph/raw/main/Periph-Setup.exe)
+2. Double-click
 
-Windows 10 ou 11. Rien d'autre à installer.
+Windows 10 or 11. Nothing else to install.
 
-Après l'installation, le fichier téléchargé peut être supprimé.
+After installation, the downloaded file can be deleted.
 
-Si Windows bloque le fichier : **Informations complémentaires**, puis **Exécuter quand même**.
+If Windows blocks the file: **More info**, then **Run anyway**.

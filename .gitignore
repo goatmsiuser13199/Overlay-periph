@@ -1,0 +1,10 @@
+.cursor/
+AGENTS.md
+.env
+.env.*
+node_modules
+dist
+src-tauri/target
+src-tauri/gen
+Periph.exe
+_probe_hid.py

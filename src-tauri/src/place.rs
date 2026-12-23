@@ -1,4 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::{PhysicalPosition, PhysicalSize, WebviewWindow};
 use windows::core::{w, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -30,8 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, FindWindowExW, FindWindowW, GetAncestor, GetForegroundWindow,
     GetSystemMetrics,
     GetWindowRect, GetWindowThreadProcessId, IsChild, IsWindowVisible, ShowWindow, WindowFromPoint,
-    GetWindowLongW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SystemParametersInfoW, GA_ROOT,
-    SW_SHOWNOACTIVATE, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GWLP_WNDPROC, HWND_TOPMOST,
+    GetClassNameW, GetWindowLongW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+    SystemParametersInfoW, GA_ROOT, SW_SHOWNOACTIVATE, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT,
+    GWLP_WNDPROC, HWND_TOPMOST,
     SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOOWNERZORDER, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NCACTIVATE,
     WM_NCPAINT, WNDPROC, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
@@ -40,6 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const START_MENU_WIDTH: i32 = 858;
 static CHROME_PREV: AtomicIsize = AtomicIsize::new(0);
 static CHROME_TASKBAR: AtomicBool = AtomicBool::new(false);
+static START_VISUAL: Mutex<Option<(Instant, isize, RECT)>> = Mutex::new(None);
 
 pub fn apply(window: &WebviewWindow, placement: &str) {
     let taskbar_mode = placement != "start";
@@ -113,10 +117,38 @@ pub fn taskbar_apparent(overlay: Option<HWND>) -> bool {
         }
         let root = GetAncestor(hit, GA_ROOT);
         let root = if root.0.is_null() { hit } else { root };
-        if hit == tray || root == tray || IsChild(tray, hit).as_bool() {
+        if belongs_to_taskbar(hit, tray) || belongs_to_taskbar(root, tray) {
             return true;
         }
         overlay.is_some_and(|hwnd| hit == hwnd || root == hwnd)
+    }
+}
+
+fn belongs_to_taskbar(hwnd: HWND, tray: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    if hwnd == tray || unsafe { IsChild(tray, hwnd) }.as_bool() {
+        return true;
+    }
+    let class = window_class(hwnd);
+    matches!(
+        class.as_str(),
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Composition.DesktopWindowContentBridge"
+            | "XamlExplorerHostIslandWindow"
+            | "Windows.UI.Input.InputSite.WindowClass"
+    )
+}
+
+fn window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize])
     }
 }
 
@@ -568,8 +600,101 @@ fn start_menu_rect() -> Option<RECT> {
     if !start_window_open(hwnd) {
         return None;
     }
+    if let Some(rect) = start_visual_rect(hwnd) {
+        return Some(rect);
+    }
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     Some(fallback_menu_rect(screen_w))
+}
+
+fn start_visual_rect(hwnd: HWND) -> Option<RECT> {
+    if let Ok(cache) = START_VISUAL.lock() {
+        if let Some((at, key, rect)) = *cache {
+            if key == hwnd.0 as isize && at.elapsed() < Duration::from_millis(450) {
+                return Some(rect);
+            }
+        }
+    }
+    let rect = measure_start_visual(hwnd)?;
+    if let Ok(mut cache) = START_VISUAL.lock() {
+        *cache = Some((Instant::now(), hwnd.0 as isize, rect));
+    }
+    Some(rect)
+}
+
+fn measure_start_visual(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let root = automation.ElementFromHandle(hwnd).ok()?;
+        let condition = automation.CreateTrueCondition().ok()?;
+        let items = root.FindAll(TreeScope_Descendants, &condition).ok()?;
+        let count = items.Length().ok()?;
+        let screen_w = GetSystemMetrics(SM_CXSCREEN);
+        let mut menu: Option<RECT> = None;
+        let mut companion_right: Option<i32> = None;
+        let mut panes: Vec<RECT> = Vec::new();
+        for index in 0..count {
+            let Ok(item) = items.GetElement(index) else {
+                continue;
+            };
+            let Ok(bounds) = item.CurrentBoundingRectangle() else {
+                continue;
+            };
+            let width = bounds.right - bounds.left;
+            let height = bounds.bottom - bounds.top;
+            if width < 24 || height < 24 || bounds.left < -8 || bounds.right > screen_w + 8 {
+                continue;
+            }
+            let id = item.CurrentAutomationId().unwrap_or_default().to_string();
+            let class = item.CurrentClassName().unwrap_or_default().to_string();
+            let rect = RECT {
+                left: bounds.left,
+                top: bounds.top,
+                right: bounds.right,
+                bottom: bounds.bottom,
+            };
+            if id == "TopLevelRoot"
+                || id == "AppsList"
+                || id == "StartMenuPinnedList"
+                || id == "SearchBoxToggleButton"
+            {
+                menu = Some(union_rect(menu, rect));
+            }
+            if id.contains("Companion") || class.contains("Companion") {
+                companion_right = Some(companion_right.map_or(rect.right, |right| right.max(rect.right)));
+            } else if height >= 220 && (140..=520).contains(&width) {
+                panes.push(rect);
+            }
+        }
+        let mut rect = menu?;
+        let menu_right = rect.right;
+        if let Some(right) = companion_right {
+            rect.right = rect.right.max(right);
+        }
+        for pane in panes {
+            if pane.left >= menu_right - 28 && pane.right > rect.right {
+                rect.right = pane.right;
+            }
+        }
+        if rect.right - rect.left < 200 {
+            return None;
+        }
+        Some(rect)
+    }
+}
+
+fn union_rect(current: Option<RECT>, next: RECT) -> RECT {
+    match current {
+        Some(rect) => RECT {
+            left: rect.left.min(next.left),
+            top: rect.top.min(next.top),
+            right: rect.right.max(next.right),
+            bottom: rect.bottom.max(next.bottom),
+        },
+        None => next,
+    }
 }
 
 fn fallback_menu_rect(screen_w: i32) -> RECT {
@@ -705,6 +830,18 @@ fn taskbar_rect() -> RECT {
     };
     unsafe {
         SHAppBarMessage(ABM_GETTASKBARPOS, &mut data);
+    }
+    if data.rc.right - data.rc.left >= 80 && data.rc.bottom - data.rc.top >= 24 {
+        return data.rc;
+    }
+    if let Some(tray) = taskbar_hwnd() {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(tray, &mut rect) }.is_ok()
+            && rect.right - rect.left >= 80
+            && rect.bottom - rect.top >= 24
+        {
+            return rect;
+        }
     }
     data.rc
 }

@@ -79,6 +79,11 @@ button {
   gap: 0;
 }
 
+body.taskbar-left .shell.taskbar {
+  justify-content: flex-start;
+  padding-left: 12px;
+}
+
 .brand {
   display: flex;
   align-items: center;

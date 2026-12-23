@@ -113,6 +113,11 @@ fn sync_startup_item(app: &AppHandle, enabled: bool) {
 }
 
 #[tauri::command]
+fn taskbar_centered() -> bool {
+    place::taskbar_centered()
+}
+
+#[tauri::command]
 fn get_theme() -> Theme {
     Theme {
         dark: !apps_use_light_theme(),
@@ -215,6 +220,7 @@ pub fn run() {
             get_devices,
             get_settings,
             get_theme,
+            taskbar_centered,
             set_placement,
             set_battery_icon,
             set_launch_at_startup,
@@ -270,6 +276,7 @@ fn spawn_start_watch(app: AppHandle) {
         let mut was_open = false;
         let mut last_stick = std::time::Instant::now() - Duration::from_secs(3);
         let mut hold_until = std::time::Instant::now();
+        let mut centered = place::taskbar_centered();
         loop {
             let placement = app
                 .state::<AppState>()
@@ -308,6 +315,16 @@ fn spawn_start_watch(app: AppHandle) {
                 }
                 was_open = open;
                 let dismissed = app.state::<AppState>().dismissed.load(Ordering::Relaxed);
+                let now_centered = place::taskbar_centered();
+                if now_centered != centered {
+                    centered = now_centered;
+                    let _ = app.emit("taskbar-centered", centered);
+                    if let Some(window) = app.get_webview_window("overlay") {
+                        if window.is_visible().unwrap_or(false) {
+                            place::apply(&window, "taskbar");
+                        }
+                    }
+                }
                 if let Some(window) = app.get_webview_window("overlay") {
                     if place::taskbar_apparent(overlay_hwnd(&window)) && !dismissed {
                         if !window.is_visible().unwrap_or(false) {

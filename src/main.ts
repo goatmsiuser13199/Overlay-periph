@@ -21,6 +21,7 @@ let devices: Device[] = [];
 let settings: Settings = { placement: "taskbar", batteryIcon: true, launchAtStartup: true };
 let hideTimer = 0;
 let drawn = "";
+let taskbarLeft = false;
 
 function levelClass(percent: number | null): string {
   if (percent == null) return "";
@@ -107,6 +108,7 @@ function renderStart() {
 function renderTaskbar() {
   document.body.classList.add("taskbar-mode");
   document.body.classList.remove("start-mode");
+  document.body.classList.toggle("taskbar-left", taskbarLeft);
   const chips = devices.length
     ? devices
         .map((device) => {
@@ -144,8 +146,10 @@ function render() {
   const next = JSON.stringify({ settings, devices });
   if (next === drawn) return;
   drawn = next;
-  if (settings.placement === "start") renderStart();
-  else renderTaskbar();
+  if (settings.placement === "start") {
+    document.body.classList.remove("taskbar-left");
+    renderStart();
+  } else renderTaskbar();
 }
 
 function bindScrollbar(list: HTMLElement) {
@@ -202,6 +206,7 @@ function applyTheme(theme: Theme) {
 
 async function boot() {
   applyTheme(await invoke<Theme>("get_theme"));
+  taskbarLeft = await invoke<boolean>("taskbar_centered");
   settings = await invoke<Settings>("get_settings");
   settings.batteryIcon = settings.batteryIcon !== false;
   settings.launchAtStartup = settings.launchAtStartup !== false;
@@ -213,6 +218,11 @@ async function boot() {
   });
   await listen<Settings>("settings", (event) => {
     settings = event.payload;
+    render();
+  });
+  await listen<boolean>("taskbar-centered", (event) => {
+    taskbarLeft = event.payload;
+    drawn = "";
     render();
   });
 }

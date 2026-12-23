@@ -150,6 +150,11 @@ pub fn stick(window: &WebviewWindow, placement: &str) {
     strip_frame(window);
     seal_chrome(window, taskbar_mode);
     if taskbar_mode {
+        if let Some((width, height)) = outer_size(window) {
+            let (x, y) = position("taskbar", width, height);
+            let _ = window.set_position(PhysicalPosition::new(x, y));
+            clamp_taskbar(window, true);
+        }
         own_taskbar(window);
     } else {
         clear_owner(window);
@@ -458,10 +463,29 @@ fn position(placement: &str, width: i32, height: i32) -> (i32, i32) {
         let y = work.bottom - height - gap;
         return (x.max(gap), y.max(gap));
     }
+    let y = taskbar.top;
+    if taskbar_centered() {
+        return (taskbar_left_slot(), y);
+    }
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let x = ((screen_w - width) / 2).max(gap);
-    let y = taskbar.top;
     (x, y)
+}
+
+pub fn taskbar_centered() -> bool {
+    match reg_dword(w!("TaskbarAl")) {
+        Some(0) => false,
+        Some(_) => true,
+        None => windows_build() >= 22000,
+    }
+}
+
+fn taskbar_left_slot() -> i32 {
+    let mut x = px(12);
+    if reg_dword(w!("TaskbarDa")) == Some(1) {
+        x += px(168);
+    }
+    x
 }
 
 pub fn start_menu_open() -> bool {
@@ -562,20 +586,45 @@ fn px(logical: i32) -> i32 {
 }
 
 fn taskbar_left_aligned() -> bool {
-    let mut value = 1u32;
+    !taskbar_centered()
+}
+
+fn reg_dword(name: windows::core::PCWSTR) -> Option<u32> {
+    let mut value = 0u32;
     let mut size = std::mem::size_of::<u32>() as u32;
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
-            w!("TaskbarAl"),
+            name,
             RRF_RT_REG_DWORD,
             None,
             Some((&mut value as *mut u32).cast()),
             Some(&mut size),
         )
     };
-    status.is_ok() && value == 0
+    status.is_ok().then_some(value)
+}
+
+fn windows_build() -> u32 {
+    let mut value = [0u16; 16];
+    let mut size = (value.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            w!("CurrentBuild"),
+            windows::Win32::System::Registry::RRF_RT_REG_SZ,
+            None,
+            Some(value.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if status.is_err() {
+        return 0;
+    }
+    let len = value.iter().position(|c| *c == 0).unwrap_or(value.len());
+    String::from_utf16_lossy(&value[..len]).parse().unwrap_or(0)
 }
 
 fn taskbar_rect() -> RECT {

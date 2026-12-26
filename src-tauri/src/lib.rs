@@ -1,5 +1,6 @@
 mod curve;
 mod hid_logitech;
+mod hid_rog;
 mod hid_symm;
 mod model;
 mod place;
@@ -352,7 +353,6 @@ fn spawn_start_watch(app: AppHandle) {
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "Afficher", true, None::<&str>)?;
     let battery_on = app
         .state::<AppState>()
         .settings
@@ -377,7 +377,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let taskbar = MenuItem::with_id(app, "taskbar", "Barre des tâches", true, None::<&str>)?;
     let start = MenuItem::with_id(app, "start", "Menu Windows", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quitter", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &battery, &startup, &taskbar, &start, &quit])?;
+    let menu = Menu::with_items(app, &[&battery, &startup, &taskbar, &start, &quit])?;
     if let Ok(mut slot) = app.state::<AppState>().battery_item.lock() {
         *slot = Some(battery);
     }
@@ -390,7 +390,6 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .tooltip("Periph")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => reveal(app),
             "battery" => {
                 let enabled = app
                     .state::<AppState>()
@@ -464,6 +463,7 @@ fn collect(app: &AppHandle, api: Option<&HidApi>) -> Vec<DeviceView> {
     let mut devices = Vec::new();
     if let Some(api) = api {
         devices.extend(hid_logitech::scan(api));
+        devices.extend(hid_rog::scan(api));
         devices.extend(hid_symm::scan(api, &state.symm));
     }
     if let Some(pods) = state.airpods.snapshot() {
@@ -471,22 +471,69 @@ fn collect(app: &AppHandle, api: Option<&HidApi>) -> Vec<DeviceView> {
     }
     let pnp = pnp_battery::scan();
     for item in pnp.devices {
-        if devices.iter().any(|d| similar(&d.name, &item.name)) {
-            continue;
-        }
-        devices.push(item);
+        merge_reading(&mut devices, item);
     }
-    for item in windows_bt::paired_with_battery(&pnp.live_names) {
-        if devices.iter().any(|d| similar(&d.name, &item.name)) {
-            continue;
-        }
-        devices.push(item);
+    for item in windows_bt::paired_with_battery(&pnp.live_names, &devices) {
+        merge_reading(&mut devices, item);
     }
     devices
+}
+
+fn merge_reading(devices: &mut Vec<DeviceView>, item: DeviceView) {
+    if let Some(current) = devices.iter_mut().find(|d| similar(&d.name, &item.name)) {
+        if current.percent.is_none() && item.percent.is_some() {
+            current.percent = item.percent;
+            current.detail = None;
+        }
+    } else {
+        devices.push(item);
+    }
+}
+
+fn input_name(name: &str) -> String {
+    name.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !matches!(*word, "logitech" | "logi" | "asus" | "keyboard" | "clavier" | "mouse" | "souris" | "wireless" | "bluetooth"))
+        .collect()
 }
 
 fn similar(a: &str, b: &str) -> bool {
     let a = a.to_lowercase();
     let b = b.to_lowercase();
+    if matches!(windows_bt::classify(&a), "keyboard" | "mouse")
+        || matches!(windows_bt::classify(&b), "keyboard" | "mouse")
+    {
+        let key = input_name(&a);
+        return a == b || (!key.is_empty() && key == input_name(&b));
+    }
     a == b || a.contains(&b) || b.contains(&a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_windows_names_without_merging_different_mx_models() {
+        assert!(similar("Logitech MX Master 3S Mouse", "MX Master 3S"));
+        assert!(similar("MX Keys S", "MX Keys S Keyboard"));
+        assert!(!similar("MX Keys", "MX Keys Mini"));
+        assert!(!similar("MX Master 3", "MX Master 3S"));
+        assert!(!similar("Keyboard", "Keyboard K380"));
+    }
+
+    #[test]
+    fn windows_percentage_complements_hid_charging_status() {
+        let hid = DeviceView {
+            id: "hid".into(), name: "MX Keys".into(), kind: "keyboard".into(),
+            percent: None, detail: Some("Bon".into()), charging: true, full: false, stale: false,
+        };
+        let mut devices = vec![hid.clone()];
+        merge_reading(&mut devices, DeviceView {
+            name: "Logitech MX Keys Keyboard".into(), percent: Some(62), charging: false, ..hid
+        });
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].percent, Some(62));
+        assert_eq!(devices[0].detail, None);
+        assert!(devices[0].charging);
+    }
 }

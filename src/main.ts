@@ -40,14 +40,23 @@ function label(device: Device): string {
   return `${device.percent}%${stale}`;
 }
 
-function percentText(device: Device): string {
-  if (device.full) return "Chargé";
-  if (device.charging) return "Charge";
-  return device.percent == null ? "n.d." : `${device.percent}%`;
+const levels = ["Critique", "Faible", "Bon", "Plein"];
+
+function batteryDisplay(device: Device) {
+  const segments = device.percent == null ? levels.indexOf(device.detail ?? "") + 1 : 0;
+  const value = device.percent == null ? levels[segments - 1] : `${device.percent}%`;
+  const status = device.full ? "Chargé" : device.charging ? "Charge" : "";
+  const text = status || value || "n.d.";
+  const extra = status && (segments || device.charging) ? value ?? "" : "";
+  return { segments, text, extra, icon: batteryMark(device, segments) };
 }
 
-function batteryMark(device: Device): string {
+function batteryMark(device: Device, segments: number): string {
   if (!settings.batteryIcon) return "";
+  if (segments) {
+    const tone = device.charging || device.full ? "charge" : segments === 1 ? "low" : segments === 2 ? "mid" : "";
+    return `<span class="batt ${tone}" aria-hidden="true" style="display:inline-grid;grid-template-columns:repeat(4,1fr);gap:1px">${"<i></i>".repeat(segments)}</span>`;
+  }
   const level = device.full ? 100 : device.percent;
   const fill = level == null ? 0 : Math.max(0, Math.min(100, level));
   const tone = device.charging || device.full ? "charge" : levelClass(device.percent);
@@ -90,14 +99,18 @@ function renderStart() {
   } else {
     list.innerHTML = devices
       .map((device) => {
-        const width = device.percent ?? 0;
+        const { segments, text, extra, icon } = batteryDisplay(device);
+        const meta = segments ? extra : label(device);
+        const charging = device.charging || device.full;
+        const width = charging ? 100 : Number(device.percent) || 0;
+        const bar = segments ? "" : `<div class="bar ${charging ? "charge" : levelClass(device.percent)}"><i style="width:${width}%"></i></div>`;
         return `<article class="row">
           <div>
             <div class="name">${escapeHtml(device.name)}</div>
-            <div class="meta">${escapeHtml(label(device))}</div>
+            ${meta ? `<div class="meta">${escapeHtml(meta)}</div>` : ""}
           </div>
-          <div class="pct ${device.charging || device.full ? "charge" : ""}">${batteryMark(device)}${percentText(device)}</div>
-          <div class="bar ${device.charging || device.full ? "charge" : levelClass(device.percent)}"><i style="width:${device.charging || device.full ? 100 : width}%"></i></div>
+          <div class="pct ${charging ? "charge" : ""}">${icon}${escapeHtml(text)}</div>
+          ${bar}
         </article>`;
       })
       .join("");
@@ -112,9 +125,9 @@ function renderTaskbar() {
   const chips = devices.length
     ? devices
         .map((device) => {
-          const pct = device.full ? "Chargé" : device.charging ? "Charge" : device.percent == null ? "n.d." : `${device.percent}%`;
-          const level = device.charging && device.percent != null ? `<small>${device.percent}%</small>` : "";
-          return `<div class="chip${device.charging || device.full ? " charge" : ""}" title="${escapeHtml(device.name)}"><b>${escapeHtml(shortName(device))}</b>${batteryMark(device)}<span>${pct}</span>${level}</div>`;
+          const { text, extra, icon } = batteryDisplay(device);
+          const level = extra ? `<small>${escapeHtml(extra)}</small>` : "";
+          return `<div class="chip${device.charging || device.full ? " charge" : ""}" title="${escapeHtml(device.name)}"><b>${escapeHtml(shortName(device))}</b>${icon}<span>${escapeHtml(text)}</span>${level}</div>`;
         })
         .join("")
     : "";
@@ -127,6 +140,12 @@ function renderTaskbar() {
 
 function shortName(device: Device): string {
   const name = device.name;
+  if (/g502\s*x/i.test(name)) return /plus/i.test(name) ? "G502 X Plus" : "G502 X";
+  const mx = name.match(/\bMX\s+(?:Master|Anywhere|Keys|Mechanical)\b(?:\s+(?:\d+[a-z]?|S|Mini|Plus|(?:for )?Mac)\b)*/i);
+  if (mx) return mx[0].replace(/^MX\s+Anywhere/i, "Anywhere").replace(/Mechanical/i, "Mech").replace(/ for Mac/i, " Mac");
+  if (/\bFalchion RX (?:Low Profile|LP)\b/i.test(name)) return "Falchion RX LP";
+  if (/^ROG Strix Scope /i.test(name)) return name.slice(10).replace(/ Wireless$/i, "");
+  if (/^ROG (Azoth|Falchion)/i.test(name)) return name.slice(4).replace(/ Low Profile$/i, " LP");
   if (/g733/i.test(name)) return "G733";
   if (/symm/i.test(name)) return "Symm 3";
   if (/k380/i.test(name)) return "K380";

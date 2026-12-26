@@ -1,16 +1,17 @@
 use crate::model::DeviceView;
-use std::collections::HashSet;
+use crate::windows_bt::{classify, input_kind};
+use std::collections::HashMap;
 use windows::core::{GUID, PCWSTR};
 
 pub struct PnpScan {
     pub devices: Vec<DeviceView>,
-    pub live_names: Vec<String>,
+    pub live_names: HashMap<String, &'static str>,
 }
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW,
     SetupDiGetDevicePropertyW, DIGCF_ALLCLASSES, DIGCF_PRESENT, SP_DEVINFO_DATA,
 };
-use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
+use windows::Win32::Devices::Properties::{DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_FriendlyName};
 use windows::Win32::Foundation::DEVPROPKEY;
 
 const DEVPKEY_DEVICE_BATTERY_LEVEL: DEVPROPKEY = DEVPROPKEY {
@@ -28,21 +29,19 @@ const DEVPKEY_DEVICE_CLASS: DEVPROPKEY = DEVPROPKEY {
     pid: 9,
 };
 
-pub fn name_live(live_names: &[String], name: &str) -> bool {
-    live_names.iter().any(|item| item.eq_ignore_ascii_case(name))
-}
-
-fn is_live_function(class: &str, name: &str) -> bool {
+fn live_function(class: &str, name: &str) -> Option<&'static str> {
     let class = class.to_lowercase();
     let name = name.to_lowercase();
-    if class == "keyboard" || class == "mouse" || class == "audioendpoint" {
-        return true;
-    }
-    class == "hidclass"
-        && (name.contains("contrôleur de jeu")
+    match class.as_str() {
+        "keyboard" => Some("keyboard"),
+        "mouse" => Some("mouse"),
+        "audioendpoint" => Some("audio"),
+        "hidclass" if name.contains("contrôleur de jeu")
             || name.contains("controleur de jeu")
             || name.contains("game controller")
-            || name.contains("gamepad"))
+            || name.contains("gamepad") => Some("gamepad"),
+        _ => None,
+    }
 }
 
 fn is_bluetooth_instance(instance: &str) -> bool {
@@ -52,8 +51,9 @@ fn is_bluetooth_instance(instance: &str) -> bool {
 
 pub fn scan() -> PnpScan {
     let mut devices = Vec::new();
-    let mut live_names = Vec::new();
-    let mut live = HashSet::new();
+    let mut live_names = HashMap::new();
+    let mut live = HashMap::new();
+    let mut input_names = HashMap::new();
     let mut pending = Vec::new();
     unsafe {
         let Ok(set) = SetupDiGetClassDevsW(None, PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_ALLCLASSES) else {
@@ -70,10 +70,10 @@ pub fn scan() -> PnpScan {
             }
             index += 1;
             let class = read_string(set, &info, &DEVPKEY_DEVICE_CLASS).unwrap_or_default();
-            let name = read_string(set, &info, &DEVPKEY_Device_FriendlyName);
-            if is_live_function(&class, name.as_deref().unwrap_or("")) {
+            let mut name = read_string(set, &info, &DEVPKEY_Device_FriendlyName);
+            if let Some(function) = live_function(&class, name.as_deref().unwrap_or("")) {
                 if let Some(container) = read_guid(set, &info, &DEVPKEY_DEVICE_CONTAINER_ID) {
-                    live.insert(container);
+                    live.entry(container).or_insert(function);
                 }
             }
             let instance = read_instance(set, &info).unwrap_or_default();
@@ -85,31 +85,36 @@ pub fn scan() -> PnpScan {
             };
             let percent = read_u8(set, &info, &DEVPKEY_DEVICE_BATTERY_LEVEL).filter(|value| *value <= 100);
             if bluetooth || percent.is_some() {
+                if name.is_none() {
+                    name = read_string(set, &info, &DEVPKEY_Device_BusReportedDeviceDesc);
+                }
+                if let (Some(id), Some(label)) = (&container, &name) {
+                    if class.eq_ignore_ascii_case("Bluetooth") && matches!(classify(label), "keyboard" | "mouse") {
+                        input_names.entry(id.clone()).or_insert_with(|| label.clone());
+                    }
+                }
                 pending.push((info.DevInst, name, bluetooth, container, percent));
             }
         }
         let _ = SetupDiDestroyDeviceInfoList(set);
     }
     for (dev_inst, name, bluetooth, container, percent) in pending {
-        let linked = !bluetooth || container.as_ref().is_some_and(|id| live.contains(id));
-        if bluetooth && linked {
-            if let Some(label) = name.as_ref() {
-                if !live_names.iter().any(|item| item.eq_ignore_ascii_case(label)) {
-                    live_names.push(label.clone());
-                }
-            }
+        let function = container.as_ref().and_then(|id| live.get(id)).copied();
+        if bluetooth && function.is_none() {
+            continue;
+        }
+        if let (Some(label), Some(kind)) = (&name, function) {
+            live_names.insert(label.to_lowercase(), kind);
         }
         let Some(percent) = percent else {
             continue;
         };
-        if !linked {
-            continue;
-        }
-        let name = name.unwrap_or_else(|| "Périphérique".into());
+        let name = container.as_ref().and_then(|id| input_names.get(id)).cloned()
+            .or(name).unwrap_or_else(|| "Périphérique".into());
         devices.push(DeviceView {
             id: format!("pnp-{dev_inst}-{name}"),
             name: name.clone(),
-            kind: classify(&name).into(),
+            kind: input_kind(&name, function).into(),
             percent: Some(percent),
             charging: false,
             full: false,
@@ -203,22 +208,5 @@ unsafe fn read_string(
         None
     } else {
         Some(name)
-    }
-}
-
-fn classify(name: &str) -> &'static str {
-    let n = name.to_lowercase();
-    if n.contains("xbox") || n.contains("controller") {
-        "gamepad"
-    } else if n.contains("keyboard") || n.contains("clavier") {
-        "keyboard"
-    } else if n.contains("mouse") || n.contains("souris") {
-        "mouse"
-    } else if n.contains("airpods") || n.contains("buds") {
-        "earbuds"
-    } else if n.contains("headset") || n.contains("casque") {
-        "headset"
-    } else {
-        "other"
     }
 }
